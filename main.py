@@ -6,11 +6,15 @@ import sys
 from google import genai
 from google.genai import types
 from dotenv import load_dotenv
+from langchain_core.tools import tool
+from langchain.agents import create_agent
+from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_core.prompts import ChatPromptTemplate
 from pgvector import Vector
 import psycopg
 from pgvector.psycopg import register_vector
 
-from constants import DIMENSIONS, EMBEDDING_MODEL, DATABASE_URL
+from constants import DIMENSIONS, EMBEDDING_MODEL, DATABASE_URL, CHAT_MODEL, SYSTEM_PROMPT
 
 
 load_dotenv()
@@ -67,8 +71,33 @@ def search(query: str, top_k: int = 3):
         return conn.execute("""
             SELECT id, content, embedding <=> %s AS distance
             FROM chunks
+            ORDER BY distance
             LIMIT %s
             """, (query_embedding, top_k)).fetchall()
+
+
+def get_context(query: str) -> list[dict]:
+    chunks = search(query)
+    return [
+        {"id": id, "content": content} for id, content, _ in chunks
+    ]
+
+
+@tool
+def search_base(query: str):
+    """Ищет дополнительный контекст о проекте согласну запросу."""
+    return get_context(query)
+
+
+def answer(query: str, llm: ChatGoogleGenerativeAI):
+    context = get_context(query)
+    prompt = ChatPromptTemplate.from_messages([
+        ("system", SYSTEM_PROMPT),
+        ("human", "Контекст: {context}. Вопрос: {query}")
+    ])
+    chain = prompt | llm
+    response = chain.invoke({"context": context, "query": query}).text
+    return response
 
 
 def main():
@@ -76,12 +105,33 @@ def main():
         index_documents()
         print("Документы проиндексированы и сохранены в базе данных.")
         return
+
+    llm = ChatGoogleGenerativeAI(
+        model=CHAT_MODEL,
+        api_key=os.getenv("GEMINI_API_KEY"))
+
+    if "agent" in sys.argv:
+        agent = create_agent(
+            model=llm,
+            tools = [search_base],
+            system_prompt=SYSTEM_PROMPT+"Перед ответом пользователю о проекте найди дополнительную ифнормацию через search_base."
+        )
+
     while True:
         query = input("Введите запрос (или 'exit' для выхода): ")
         if query.lower() == "exit":
             break
-        for id, content, distance in search(query):
-            print(f"ID: {id}, Расстояние: {distance:.4f}\nСодержимое: {content}\n")
+        if "search" in sys.argv:
+            for id, content, distance in search(query):
+                print(f"ID: {id}, Расстояние: {distance:.4f}\nСодержимое: {content}\n")
+        if "agent" in sys.argv:
+            result = agent.invoke({"messages": [
+                {"role": "user", "content": query}
+            ]})
+            print(result["messages"][-1].text)
+        else:
+            response = answer(query, llm)
+            print(response)
 
 
 if __name__ == "__main__":
